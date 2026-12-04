@@ -16,10 +16,10 @@ interface RequestParams {
 }
 
 /**
- * UserAccessGuard — allows ADMIN unconditionally, or a user/merchant accessing
+ * UserAccessGuard — allows ADMIN unconditionally, or a user accessing
  * their own resource (request.user.id === request.params.id).
  *
- * Neither USER nor MERCHANT has unconditional access to other resources.
+ * Role.USER does not have unconditional access to other resources.
  * Assumes JwtAuthGuard has already run and populated request.user.
  * Apply at the method level on any :id-scoped route.
  */
@@ -33,7 +33,9 @@ export class UserAccessGuard implements CanActivate {
     const user = req.user;
     const paramId = req.params?.id;
 
-    if (user?.role === Role.ADMIN || user?.id === paramId) {
+    const isOwner = Boolean(user?.id && paramId && user.id === paramId);
+
+    if (user?.role === Role.ADMIN || isOwner) {
       return true;
     }
 

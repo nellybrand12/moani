@@ -7,6 +7,7 @@ import {
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../lib/database/prisma/prisma.service';
 import { EmailOtpService } from '../auth/email-otp.service';
+import { normalizeEmail } from '../common/utils/email.util';
 import type { UpdateUserDto } from './dto/update-user.dto';
 import { UserEntity } from './entities/user.entity';
 
@@ -67,14 +68,13 @@ export class UsersService {
         throw new UnauthorizedException('Invalid account password');
       }
 
-      transactionPinHash = await bcrypt.hash(
-        dto.transactionPin,
-        BCRYPT_ROUNDS,
-      );
+      transactionPinHash = await bcrypt.hash(dto.transactionPin, BCRYPT_ROUNDS);
     }
 
+    const normalizedEmail =
+      dto.email !== undefined ? normalizeEmail(dto.email) : undefined;
     const emailChanging =
-      dto.email !== undefined && dto.email !== current.email;
+      normalizedEmail !== undefined && normalizedEmail !== current.email;
 
     // Strip transient/auth fields from Prisma update payload
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -84,6 +84,7 @@ export class UsersService {
       where: { id },
       data: {
         ...updateFields,
+        ...(normalizedEmail !== undefined ? { email: normalizedEmail } : {}),
         ...(transactionPinHash ? { transactionPinHash } : {}),
         // Reset verification whenever the email address changes.
         ...(emailChanging ? { isEmailVerified: false } : {}),
@@ -92,8 +93,8 @@ export class UsersService {
 
     // Send OTP after the row is persisted; if email send fails the email is
     // still saved (unverified) and the user can re-trigger via a repeat PATCH.
-    if (emailChanging && dto.email) {
-      await this.emailOtp.send(id, dto.email);
+    if (emailChanging && normalizedEmail) {
+      await this.emailOtp.send(id, normalizedEmail);
     }
 
     return new UserEntity(updated);

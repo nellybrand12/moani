@@ -1,6 +1,5 @@
 import {
   BadRequestException,
-  ConflictException,
   Inject,
   Injectable,
   Logger,
@@ -17,6 +16,11 @@ import { MailService } from '../lib/mail/mail.service';
 import { SmsService } from '../notifications/sms.service';
 import { TokenBlacklistService } from '../lib/token-blacklist/token-blacklist.service';
 import type { ResetMethodChoice } from './dto/choose-reset-method.dto';
+import {
+  acquireAtomicCooldown,
+  enforceHourlyCap,
+  OTP_COOLDOWN_SECONDS,
+} from './otp-rate-limit.util';
 
 const BCRYPT_ROUNDS = 10;
 
@@ -77,7 +81,7 @@ export class PasswordResetService {
    * Minimum interval between OTP sends for the same reset session.
    * Independent of the per-IP throttler — both apply simultaneously.
    */
-  private readonly cooldownSeconds = 90;
+  private readonly cooldownSeconds = OTP_COOLDOWN_SECONDS;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -126,6 +130,8 @@ export class PasswordResetService {
    * account is confirmed. This is a deliberate decision point, not an oversight.
    */
   async initiate(phoneNumber: string): Promise<{ resetSessionId: string }> {
+    await enforceHourlyCap(this.redis, `otp-hourly:${phoneNumber}`);
+
     const user = await this.prisma.db.user.findUnique({
       where: { phone: phoneNumber },
       select: { id: true },
@@ -185,45 +191,48 @@ export class PasswordResetService {
     const session = await this.loadLiveSession(sessionId);
 
     if (method === 'OTP') {
-      // ── Per-session cooldown (90 s) ────────────────────────────────────
-      // Same pattern as OtpService: prevents rapid re-sends while still
-      // allowing up to 3 sends per 15-min window (enforced by @Throttle).
+      // ── Atomic per-session cooldown (90 s) ────────────────────────────
+      // Acquire cooldown lock atomically with SET ... EX 90 NX before sending.
+      // If the send fails, delete the cooldown key so the user is not locked out.
       const cooldownKey = `pwd-reset-cooldown:${session.id}`;
-      const remainingCooldown = await this.redis.ttl(cooldownKey);
-      if (remainingCooldown > 0) {
-        throw new ConflictException({
-          statusCode: 409,
-          message: 'Please wait before requesting another code.',
-          retryAfterSeconds: remainingCooldown,
+      await acquireAtomicCooldown(
+        this.redis,
+        cooldownKey,
+        this.cooldownSeconds,
+      );
+
+      try {
+        const user = await this.prisma.db.user.findUnique({
+          where: { id: session.userId },
+          select: { phone: true },
         });
-      }
 
-      const code = randomInt(100_000, 1_000_000).toString();
-      const otpHash = await bcrypt.hash(code, BCRYPT_ROUNDS);
+        await enforceHourlyCap(
+          this.redis,
+          `otp-hourly:${user?.phone ?? session.id}`,
+        );
 
-      await this.prisma.db.passwordResetSession.update({
-        where: { id: session.id },
-        data: { method: 'OTP', otpHash, attempts: 0 },
-      });
+        const code = randomInt(100_000, 1_000_000).toString();
+        const otpHash = await bcrypt.hash(code, BCRYPT_ROUNDS);
 
-      const user = await this.prisma.db.user.findUnique({
-        where: { id: session.userId },
-        select: { phone: true },
-      });
-
-      if (user) {
-        await this.sms.sendOtp({
-          phone: user.phone,
-          code,
-          flow: 'password-reset',
-          channel: 'sms',
-          expiresInMinutes: this.sessionTtlSeconds / 60,
+        await this.prisma.db.passwordResetSession.update({
+          where: { id: session.id },
+          data: { method: 'OTP', otpHash, attempts: 0 },
         });
-      }
 
-      // Set cooldown AFTER successful send — a failed SMS should not lock
-      // the user out.
-      await this.redis.set(cooldownKey, '1', 'EX', this.cooldownSeconds);
+        if (user) {
+          await this.sms.sendOtp({
+            phone: user.phone,
+            code,
+            flow: 'password-reset',
+            channel: 'sms',
+            expiresInMinutes: this.sessionTtlSeconds / 60,
+          });
+        }
+      } catch (err) {
+        await this.redis.del(cooldownKey);
+        throw err;
+      }
     } else {
       // EMAIL_LINK path
       const user = await this.prisma.db.user.findUnique({
@@ -235,6 +244,8 @@ export class PasswordResetService {
       // This is the secure default: the response does not reveal whether the
       // account has email, or whether it's verified.
       if (user?.email && user.isEmailVerified) {
+        await enforceHourlyCap(this.redis, `otp-hourly:${user.email}`);
+
         const rawToken = randomBytes(64).toString('hex');
         const emailTokenHash = await bcrypt.hash(rawToken, BCRYPT_ROUNDS);
 
@@ -354,14 +365,9 @@ export class PasswordResetService {
    * POST /auth/password-reset/complete  { resetToken, newPassword, confirmPassword }
    *
    * Validates the single-use resetToken, enforces password policy, writes the
-   * new password hash, invalidates all live JWTs for that user (best-effort —
-   * see note below), and sends a "password changed" notification.
-   *
-   * ⚠️ Session-invalidation caveat:
-   * TokenBlacklistService is in-memory and process-scoped. Revoking tokens here
-   * will NOT propagate to other server instances in a multi-replica deployment.
-   * TODO: replace TokenBlacklistService with a Redis-backed implementation when
-   * scaling beyond a single instance (same applies to logout).
+   * new password hash, revokes the resetToken via the Redis-backed
+   * TokenBlacklistService (shared across instances) so it cannot be replayed,
+   * and sends a "password changed" notification.
    */
   async complete(
     rawResetToken: string,
@@ -423,8 +429,7 @@ export class PasswordResetService {
     }
     const expSec = decoded?.exp ?? nowSec;
     const ttlMs = Math.max((expSec - nowSec) * 1000, 0);
-    this.blacklist.revoke(rawResetToken, ttlMs);
-    // NOTE: This only revokes on the current process. See ⚠️ caveat above.
+    await this.blacklist.revoke(rawResetToken, ttlMs);
 
     // 6. Send "password changed" notification so the account holder knows.
     const user = await this.prisma.db.user.findUnique({

@@ -1,26 +1,14 @@
 import {
+  IsEmail,
   IsEnum,
   IsOptional,
   IsPhoneNumber,
-  IsEmail,
   IsString,
   MaxLength,
   MinLength,
 } from 'class-validator';
-
-/**
- * Starter set of business types covering common informal and formal
- * categories relevant to Cameroon's informal commerce sector.
- */
-enum BusinessTypeDto {
-  RETAIL = 'RETAIL',
-  SALON_BARBERSHOP = 'SALON_BARBERSHOP',
-  RESTAURANT_FOOD = 'RESTAURANT_FOOD',
-  SERVICES = 'SERVICES',
-  TRANSPORT = 'TRANSPORT',
-  WHOLESALE = 'WHOLESALE',
-  OTHER = 'OTHER',
-}
+import { BusinessType } from '../../../../generated/prisma/client';
+import { NormalizeEmail } from '../../../common/utils/email.util';
 
 /**
  * AddBusinessDto — Tier 1 fields only.
@@ -34,8 +22,8 @@ export class AddBusinessDto {
   @MaxLength(200)
   businessName: string;
 
-  @IsEnum(BusinessTypeDto)
-  businessType: BusinessTypeDto;
+  @IsEnum(BusinessType)
+  businessType: BusinessType;
 
   @IsString()
   @MinLength(2)
@@ -48,6 +36,7 @@ export class AddBusinessDto {
   city: string;
 
   @IsOptional()
+  @NormalizeEmail()
   @IsEmail()
   businessEmail?: string;
 

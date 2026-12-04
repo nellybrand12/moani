@@ -1,5 +1,4 @@
 import {
-  ConflictException,
   Inject,
   Injectable,
   Logger,
@@ -13,6 +12,11 @@ import { REDIS_CLIENT } from '../redis/redis.constants';
 import { SmsService } from '../notifications/sms.service';
 import { WhatsappService } from '../notifications/whatsapp.service';
 import type { OtpChannel } from './dto/send-otp.dto';
+import {
+  acquireAtomicCooldown,
+  enforceHourlyCap,
+  OTP_COOLDOWN_SECONDS,
+} from './otp-rate-limit.util';
 
 interface OtpRecord {
   codeHash: string;
@@ -28,23 +32,20 @@ interface OtpRecord {
  *
  * Delivery is supported via WhatsApp and SMS to the user's phone number.
  *
- * Rate limiting (two independent layers):
+ * Rate limiting (three independent layers):
  *  1. Per-IP:    @Throttle on the controller (3 req / 15 min)
- *  2. Per-phone: 90-second cooldown enforced here via a separate Redis key.
- *                Returns 409 (not 429) with `retryAfterSeconds` so the
- *                mobile app can render an accurate countdown timer.
+ *  2. Per-phone cooldown: Atomic `SET otp-cooldown:<phone> 1 EX 90 NX` BEFORE send.
+ *                         Returns 409 with `retryAfterSeconds` from TTL.
+ *                         Deleted if the send fails so a failed send never locks out.
+ *  3. Per-phone hourly:   `INCR otp-hourly:<phone>` with `EXPIRE 3600` on first increment,
+ *                         max 5 per hour. Returns 429 with `Retry-After` from TTL.
  */
 @Injectable()
 export class OtpService {
   private readonly logger = new Logger(OtpService.name);
   private readonly ttlSeconds: number;
   private readonly maxAttempts = 5;
-
-  /**
-   * Minimum interval between OTP sends for the same phone number.
-   * Independent of the per-IP throttler — both apply simultaneously.
-   */
-  private readonly cooldownSeconds = 90;
+  private readonly cooldownSeconds = OTP_COOLDOWN_SECONDS;
 
   constructor(
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
@@ -64,58 +65,56 @@ export class OtpService {
     return `otp-cooldown:${phone}`;
   }
 
+  /** Redis key for the per-phone hourly OTP cap. */
+  private hourlyKey(phone: string): string {
+    return `otp-hourly:${phone}`;
+  }
+
   /**
    * Generates a 6-digit OTP, hashes it, stores it in Redis with TTL,
    * and sends it to the provided phone number via SMS or WhatsApp.
    *
-   * A fresh send always overwrites and un-expires any previous code
-   * for this phone — only the newest code is ever valid.
-   *
-   * Enforces a 90-second per-phone cooldown. If the cooldown is active,
-   * throws ConflictException (409) with the remaining seconds so the
-   * mobile app can show "Resend in 0:47".
+   * 1. Atomically sets `otp-cooldown:<phone>` with `EX 90 NX` before sending.
+   *    If already set, throws 409 ConflictException with `retryAfterSeconds` from TTL.
+   * 2. Increments `otp-hourly:<phone>` (sets `EXPIRE 3600` on first increment).
+   *    If > 5, deletes the cooldown key and throws 429 with `retryAfter` from TTL.
+   * 3. Stores the hashed OTP and dispatches via SMS/WhatsApp.
+   *    If dispatch fails, deletes the cooldown key so a failed send never locks the user out.
    */
   async send(phone: string, channel: OtpChannel = 'sms'): Promise<void> {
-    // ── Per-phone cooldown (90 s) ───────────────────────────────────────
-    // This is independent of the per-IP throttler. A user can hit this
-    // even if they haven't exhausted their 3-per-15-min IP allowance.
-    const remainingCooldown = await this.redis.ttl(this.cooldownKey(phone));
-    if (remainingCooldown > 0) {
-      throw new ConflictException({
-        statusCode: 409,
-        message: 'Please wait before requesting another code.',
-        retryAfterSeconds: remainingCooldown,
+    const cdKey = this.cooldownKey(phone);
+
+    // 1. Atomic 90-second cooldown lock before sending
+    await acquireAtomicCooldown(this.redis, cdKey, this.cooldownSeconds);
+
+    try {
+      // 2. Per-phone hourly cap (max 5 / hour)
+      await enforceHourlyCap(this.redis, this.hourlyKey(phone));
+
+      const code = randomInt(100_000, 1_000_000).toString();
+      const codeHash = await bcrypt.hash(code, 10);
+      const record: OtpRecord = { codeHash, attempts: 0 };
+
+      // SET + EX stores the record and sets its expiry atomically.
+      await this.redis.set(
+        this.key(phone),
+        JSON.stringify(record),
+        'EX',
+        this.ttlSeconds,
+      );
+
+      await this.sms.sendOtp({
+        phone,
+        code,
+        flow: 'login',
+        channel,
+        expiresInMinutes: this.ttlSeconds / 60,
       });
+    } catch (err) {
+      // Delete cooldown key on failure so a failed send never locks the user out.
+      await this.redis.del(cdKey);
+      throw err;
     }
-
-    const code = randomInt(100_000, 1_000_000).toString();
-    const codeHash = await bcrypt.hash(code, 10);
-    const record: OtpRecord = { codeHash, attempts: 0 };
-
-    // SET + EX stores the record and sets its expiry atomically.
-    await this.redis.set(
-      this.key(phone),
-      JSON.stringify(record),
-      'EX',
-      this.ttlSeconds,
-    );
-
-    await this.sms.sendOtp({
-      phone,
-      code,
-      flow: 'login',
-      channel,
-      expiresInMinutes: this.ttlSeconds / 60,
-    });
-
-    // Set cooldown AFTER successful send — a failed send (e.g. SMS
-    // provider down) should not lock the user out.
-    await this.redis.set(
-      this.cooldownKey(phone),
-      '1',
-      'EX',
-      this.cooldownSeconds,
-    );
   }
 
   /**
@@ -132,8 +131,6 @@ export class OtpService {
     const raw = await this.redis.get(this.key(phone));
 
     if (!raw) {
-      // Covers "never sent", "expired" (Redis already deleted it), and
-      // "already consumed" (verify() deletes on success) in one check.
       throw new UnauthorizedException(
         'OTP expired or not found, request a new one',
       );
@@ -152,8 +149,6 @@ export class OtpService {
 
     if (!isMatch) {
       record.attempts += 1;
-      // KEEPTTL: update the attempts count without resetting the
-      // expiry clock — a bad guess shouldn't buy the attacker more time.
       await this.redis.set(this.key(phone), JSON.stringify(record), 'KEEPTTL');
       throw new UnauthorizedException('Invalid OTP');
     }

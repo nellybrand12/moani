@@ -12,7 +12,6 @@ datasource db {
 // ── Enums ────────────────────────────────────────────────────────────────────
 enum Role {
   USER
-  MERCHANT
   ADMIN
 }
 
@@ -79,7 +78,7 @@ model User {
 
   passwordResetSessions PasswordResetSession[]
   adminProfile          AdminProfile?
-  merchantOwnerProfile  MerchantOwnerProfile?
+  kycProfile            KycProfile?
   ownedBusinesses       Business[]
 
   @@map("users")
@@ -137,10 +136,10 @@ model AdminProfile {
   @@map("admin_profiles")
 }
 
-/// Merchant owner KYC profile linked 1:1 to a User with role=MERCHANT.
-/// KYC documents are submitted after account creation; kycStatus tracks
+/// KYC profile linked 1:1 to a User (any role).
+/// Created lazily on first KYC action; kycStatus tracks
 /// the verification lifecycle.
-model MerchantOwnerProfile {
+model KycProfile {
   id                String          @id @default(uuid())
   userId            String          @unique
   user              User            @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -152,10 +151,10 @@ model MerchantOwnerProfile {
   kycVerifiedAt     DateTime?
   verifiedByAdminId String?
 
-  @@map("merchant_owner_profiles")
+  @@map("kyc_profiles")
 }
 
-/// A business owned by a merchant. One merchant can own many businesses.
+/// A business owned by a user (any role). One user can own many businesses.
 /// Tier 1 = informal/sole-proprietor (owner KYC only).
 /// Tier 2 = formally registered (requires additional KYB documents).
 model Business {

@@ -1,98 +1,108 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Moani Backend
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+Backend API for **Moani**, a Cameroon-focused fintech application. It handles identity and onboarding (`USER`, `ADMIN`), phone OTP registration (SMS and WhatsApp), JWT authentication with Redis-backed token revocation, email verification, multi-step password reset, user profile management, lazy `KycProfile` verification, and Tier 1 business ownership.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+> Full architecture, database schema, endpoints, and security documentation live in [`docs/Alldoc.md`](./docs/Alldoc.md).
 
-## Description
+---
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+## Tech Stack
 
-## Project setup
+- **Framework:** NestJS 11 (Express adapter), TypeScript 5
+- **ORM & Database:** Prisma 7 (`@prisma/adapter-pg`, generated client in `generated/prisma`) + PostgreSQL (Supabase)
+- **Cache & Rate Limiting:** Redis (`ioredis` / Upstash) + `@nestjs/throttler`
+- **Auth & Security:** `@nestjs/jwt`, `passport-jwt`, `bcrypt`, `helmet`, AES-256-GCM encryption (`EncryptionService`), `class-validator`, `class-transformer`
+- **Messaging:** Africa's Talking (SMS & WhatsApp), Resend (email)
+- **Testing:** Jest 30, `ts-jest`, Supertest
+
+---
+
+## Local Setup
 
 ```bash
-$ npm install
+git clone <repo-url>
+cd MOANI
+npm install
+cp .env.example .env
 ```
 
-## Compile and run the project
+Generate a 32-byte base64 key for `ENCRYPTION_KEY`:
 
 ```bash
-# development
-$ npm run start
-
-# watch mode
-$ npm run start:dev
-
-# production mode
-$ npm run start:prod
+node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 ```
 
-## Run tests
+---
+
+## Environment Variables
+
+See [`.env.example`](./.env.example) for the complete list and example values.
+
+### Required to Boot & Run
+
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | Runtime PostgreSQL connection string (direct or session-mode) used by `PrismaService` |
+| `MIGRATE_URL` | Direct/session-mode PostgreSQL connection string used by Prisma CLI (`prisma.config.ts`, never a transaction pooler) |
+| `REDIS_URL` | Redis connection string (`ioredis`) for OTPs, rate limits, lockouts, and token blacklist |
+| `JWT_SECRET` | Secret for signing and verifying JWT access and password-reset tokens |
+| `ENCRYPTION_KEY` | Base64-encoded 32-byte key for AES-256-GCM encryption of `KycProfile.idDocumentNumber` and `Business.taxId` |
+
+### Required in Production (`NODE_ENV=production`)
+
+| Variable | Purpose |
+|---|---|
+| `PUBLIC_BASE_URL` | `https://` origin used by the 308 HTTP-to-HTTPS redirect middleware |
+| `AT_API_KEY`, `AT_USERNAME` | Africa's Talking credentials (set `OTP_CONSOLE_FALLBACK=true` if providers are not live yet; otherwise production fails closed with 503) |
+| `RESEND_API_KEY`, `RESEND_FROM_EMAIL` | Resend credentials for email OTP and password-reset emails |
+
+Optional/admin variables documented in [`.env.example`](./.env.example) and [`docs/Alldoc.md`](./docs/Alldoc.md) include `PORT`, `JWT_EXPIRES_IN`, `CORS_ORIGINS`, `FRONTEND_URL`, `OTP_TTL_MINUTES`, `OTP_CONSOLE_FALLBACK`, and `SEED_ADMIN_*`.
+
+---
+
+## Database Migrations & Admin Bootstrap
+
+Generate the Prisma client and apply all migrations (requires `MIGRATE_URL` in `.env`):
 
 ```bash
-# unit tests
-$ npm run test
-
-# e2e tests
-$ npm run test:e2e
-
-# test coverage
-$ npm run test:cov
+npx prisma generate
+npx prisma migrate deploy
 ```
 
-## Deployment
-
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+Bootstrap the first `ADMIN` account (idempotent; refuses to promote an existing `USER`):
 
 ```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+export SEED_ADMIN_EMAIL="admin@example.com"
+export SEED_ADMIN_PHONE="+237670000001"
+export SEED_ADMIN_PASSWORD="YourStrongPassword1"
+export SEED_ADMIN_FULL_NAME="Root Admin"
+
+npm run seed:admin
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+Subsequent admins can be created via `POST /auth/admin/register` by an authenticated `ADMIN`.
 
-## Resources
+---
 
-Check out a few resources that may come in handy when working with NestJS:
+## NPM Scripts
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+| Command | Description |
+|---|---|
+| `npm run start:dev` | Start NestJS in watch mode |
+| `npm run build` | Run `prisma generate && nest build` |
+| `npm run start:prod` | Run `npx prisma migrate deploy && node dist/src/main.js` |
+| `npm run lint` | Run ESLint with `--fix` across `src/` and `test/` |
+| `npm run format` | Format `src/` and `test/` with Prettier |
+| `npm test` | Run Jest unit tests (`src/**/*.spec.ts`) |
+| `npm run test:e2e` | Run Jest e2e tests (`test/*.e2e-spec.ts`) |
+| `npm run test:cov` | Run unit tests with coverage report |
+| `npm run seed:admin` | Create the initial `ADMIN` user + `AdminProfile` |
+| `npm run backfill:kyc-encryption` | Dry-run encryption backfill for legacy plaintext KYC/KYB identifiers (`-- --apply` to write) |
+| `npm run backfill:email-lowercase` | Dry-run lowercase normalization for legacy `users.email` rows (`-- --apply` to write; skips case collisions) |
 
-## Support
+---
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+## Documentation
 
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+- [`docs/Alldoc.md`](./docs/Alldoc.md) — Complete system reference (architecture, schema, API endpoints, security controls, tests)
+- [`docs/specs/`](./docs/specs/) — Feature specifications and verification checklists

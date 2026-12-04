@@ -8,6 +8,7 @@ import {
   ValidatorConstraintInterface,
   ValidationArguments,
 } from 'class-validator';
+import { NormalizeEmail } from '../../common/utils/email.util';
 
 /**
  * Ensures exactly one of `phone` or `email` is provided — not both, not neither.
@@ -32,6 +33,7 @@ export class LoginDto {
   phone?: string;
 
   @IsOptional()
+  @NormalizeEmail()
   @IsEmail()
   email?: string;
 

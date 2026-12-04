@@ -18,10 +18,11 @@ export class AuditLogService {
    * Persists an audit log record for an administrative action.
    *
    * @param actorUserId - UUID of the admin who initiated the action
-   * @param action - Action descriptor (e.g. "MERCHANT_APPROVED", "USER_SUSPENDED")
-   * @param targetType - Type of the entity being acted upon (e.g. "User", "Merchant")
+   * @param action - Action descriptor (e.g. "BUSINESS_APPROVED", "USER_SUSPENDED")
+   * @param targetType - Type of the entity being acted upon (e.g. "User", "Business")
    * @param targetId - Identifier of the entity being acted upon
    * @param metadata - Optional JSON details specific to the event
+   * @param client - Optional transaction client so the log commits atomically with the action
    */
   async log(
     actorUserId: string,
@@ -29,12 +30,13 @@ export class AuditLogService {
     targetType: string,
     targetId: string,
     metadata?: Prisma.InputJsonValue | Record<string, unknown>,
+    client?: Prisma.TransactionClient,
   ) {
     this.logger.log(
       `[AUDIT] Actor: ${actorUserId} | Action: ${action} | Target: ${targetType}:${targetId}`,
     );
 
-    return this.prisma.db.auditLog.create({
+    return (client ?? this.prisma.db).auditLog.create({
       data: {
         actorUserId,
         action,

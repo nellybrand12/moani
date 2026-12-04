@@ -13,7 +13,7 @@ interface RequestUser {
 
 /**
  * AdminGuard — allows only users with Role.ADMIN.
- * Neither Role.USER nor Role.MERCHANT have administrative access.
+ * Regular users (Role.USER) do not have administrative access.
  *
  * Assumes JwtAuthGuard has already run and populated request.user.
  * Apply at the method level, after JwtAuthGuard at the class level.

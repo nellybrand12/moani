@@ -1,4 +1,12 @@
+/* eslint-disable @typescript-eslint/no-unsafe-member-access */
+/* eslint-disable prettier/prettier */
+/* eslint-disable @typescript-eslint/no-unsafe-assignment */
 import { Injectable, Logger } from '@nestjs/common';
+import {
+  handleDeliveryFallback,
+  maskRecipient,
+  warnIfConsoleFallbackInProd,
+} from '../common/logging/delivery-fallback.util';
 import { isAfricasTalkingConfigured } from './sms.service';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -22,7 +30,7 @@ export function isAtWhatsappConfigured(): boolean {
 /**
  * WhatsappService — WhatsApp message delivery via Africa's Talking.
  *
- * Stubs to a console log when AT credentials / AT_WHATSAPP_NUMBER are absent or placeholder.
+ * Uses shared SEC-03 fallback helper for stub and delivery-error paths.
  */
 @Injectable()
 export class WhatsappService {
@@ -36,10 +44,12 @@ export class WhatsappService {
     this.isConfigured = isAtWhatsappConfigured();
     this.from = process.env['AT_WHATSAPP_NUMBER']?.trim() ?? '';
 
+    warnIfConsoleFallbackInProd(this.logger, WhatsappService.name);
+
     if (!this.isConfigured) {
       this.whatsapp = null;
       this.logger.warn(
-        "Africa's Talking WhatsApp credentials not configured or placeholder detected — WhatsApp delivery is stubbed.",
+        "Africa's Talking WhatsApp credentials not configured or placeholder detected — WhatsApp delivery is in stub mode.",
       );
     } else {
       try {
@@ -57,13 +67,27 @@ export class WhatsappService {
     }
   }
 
-  async send(phone: string, message: string): Promise<void> {
+  async send(
+    phone: string,
+    message: string,
+    flow = 'WHATSAPP',
+  ): Promise<void> {
+    const flowLabel = flow.toUpperCase();
+
     if (!this.isConfigured) {
-      this.logger.log(`[WHATSAPP STUB] To: ${phone} | Message: ${message}`);
+      handleDeliveryFallback({
+        logger: this.logger,
+        mode: 'stub',
+        channel: 'WHATSAPP',
+        flowLabel,
+        recipient: phone,
+        sensitiveDetail: `Message: ${message}`,
+      });
       return;
     }
 
     try {
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-call
       await this.whatsapp.sendMessage({
         waNumber: this.from,
         phoneNumber: phone,
@@ -73,12 +97,17 @@ export class WhatsappService {
       });
     } catch (err) {
       this.logger.error(
-        `Africa's Talking WhatsApp delivery failed to ${phone}: ${(err as Error)?.message}`,
+        `Africa's Talking WhatsApp delivery failed to ${maskRecipient(phone)}: ${(err as Error)?.message}`,
       );
-      this.logger.warn(`[WHATSAPP FALLBACK] To: ${phone} | Message: ${message}`);
+      handleDeliveryFallback({
+        logger: this.logger,
+        mode: 'fallback',
+        channel: 'WHATSAPP',
+        flowLabel,
+        recipient: phone,
+        sensitiveDetail: `Message: ${message}`,
+      });
       throw err;
     }
   }
 }
-
-

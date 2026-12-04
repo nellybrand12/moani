@@ -31,9 +31,9 @@ describe('AuditLogService', () => {
     const expectedRecord = {
       id: 'audit-log-uuid-1',
       actorUserId: 'admin-uuid-1',
-      action: 'MERCHANT_APPROVED',
-      targetType: 'Merchant',
-      targetId: 'merchant-uuid-1',
+      action: 'BUSINESS_APPROVED',
+      targetType: 'Business',
+      targetId: 'business-uuid-1',
       metadata: { reason: 'KYC verified' },
       createdAt: new Date(),
     };
@@ -42,9 +42,9 @@ describe('AuditLogService', () => {
 
     const result = await service.log(
       'admin-uuid-1',
-      'MERCHANT_APPROVED',
-      'Merchant',
-      'merchant-uuid-1',
+      'BUSINESS_APPROVED',
+      'Business',
+      'business-uuid-1',
       { reason: 'KYC verified' },
     );
 
@@ -52,9 +52,9 @@ describe('AuditLogService', () => {
     expect(prisma.db.auditLog.create).toHaveBeenCalledWith({
       data: {
         actorUserId: 'admin-uuid-1',
-        action: 'MERCHANT_APPROVED',
-        targetType: 'Merchant',
-        targetId: 'merchant-uuid-1',
+        action: 'BUSINESS_APPROVED',
+        targetType: 'Business',
+        targetId: 'business-uuid-1',
         metadata: { reason: 'KYC verified' },
       },
     });

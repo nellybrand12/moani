@@ -11,9 +11,10 @@ import { NotificationsModule } from './notifications/notifications.module';
 import { RedisModule } from './redis/redis.module';
 import { TokenBlacklistModule } from './lib/token-blacklist/token-blacklist.module';
 import { AuditLogModule } from './lib/audit-log/audit-log.module';
+import { CryptoModule } from './lib/crypto/crypto.module';
 import { UsersModule } from './users/users.module';
 import { AdminModule } from './module/admin/admin.module';
-import { MerchantModule } from './module/merchant/merchant.module';
+import { BusinessModule } from './module/business/business.module';
 
 @Module({
   imports: [
@@ -35,13 +36,14 @@ import { MerchantModule } from './module/merchant/merchant.module';
     RedisModule,
     TokenBlacklistModule,
     AuditLogModule,
+    CryptoModule,
     MailModule,
     NotificationsModule,
     PrismaModule,
     UsersModule,
     AuthModule,
     AdminModule,
-    MerchantModule,
+    BusinessModule,
   ],
   controllers: [AppController],
   providers: [

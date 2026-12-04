@@ -9,6 +9,7 @@ import {
   MaxLength,
   MinLength,
 } from 'class-validator';
+import { NormalizeEmail } from '../../common/utils/email.util';
 import { MinimumAge } from '../../common/validators/minimum-age.validator';
 
 export class RegisterDto {
@@ -31,6 +32,7 @@ export class RegisterDto {
   lastName: string;
 
   @IsOptional()
+  @NormalizeEmail()
   @IsEmail()
   email?: string;
 

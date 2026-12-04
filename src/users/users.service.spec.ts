@@ -173,6 +173,47 @@ describe('UsersService', () => {
       expect(emailOtp.send).not.toHaveBeenCalled();
     });
 
+    it('normalizes mixed-case email on update and sends OTP to the normalized address', async () => {
+      prisma.db.user.findUnique.mockResolvedValue(mockUser);
+      prisma.db.user.update.mockResolvedValue({
+        ...mockUser,
+        email: 'new.mixed@example.com',
+        isEmailVerified: false,
+      });
+
+      const result = await service.update('uuid-1', {
+        email: '  New.Mixed@Example.COM  ',
+      });
+
+      expect(result.email).toBe('new.mixed@example.com');
+      expect(prisma.db.user.update).toHaveBeenCalledWith({
+        where: { id: 'uuid-1' },
+        data: {
+          email: 'new.mixed@example.com',
+          isEmailVerified: false,
+        },
+      });
+      expect(emailOtp.send).toHaveBeenCalledWith(
+        'uuid-1',
+        'new.mixed@example.com',
+      );
+    });
+
+    it('does not treat a casing-only change as a new email when normalized value matches current email', async () => {
+      prisma.db.user.findUnique.mockResolvedValue(mockUser);
+      prisma.db.user.update.mockResolvedValue(mockUser);
+
+      await service.update('uuid-1', {
+        email: 'USER@Example.COM',
+      });
+
+      expect(emailOtp.send).not.toHaveBeenCalled();
+      expect(prisma.db.user.update).toHaveBeenCalledWith({
+        where: { id: 'uuid-1' },
+        data: { email: 'user@example.com' },
+      });
+    });
+
     describe('transactionPin update', () => {
       it('throws BadRequestException when transactionPin is provided without password', async () => {
         prisma.db.user.findUnique.mockResolvedValue(mockUser);

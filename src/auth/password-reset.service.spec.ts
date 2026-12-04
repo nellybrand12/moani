@@ -1,6 +1,10 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 /* eslint-disable @typescript-eslint/no-unsafe-member-access */
-import { BadRequestException, UnauthorizedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Test, TestingModule } from '@nestjs/testing';
@@ -9,6 +13,7 @@ import { MailService } from '../lib/mail/mail.service';
 import { SmsService } from '../notifications/sms.service';
 import { TokenBlacklistService } from '../lib/token-blacklist/token-blacklist.service';
 import { REDIS_CLIENT } from '../redis/redis.constants';
+import { OtpHourlyLimitException } from './otp-rate-limit.util';
 import { PasswordResetService } from './password-reset.service';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -60,15 +65,49 @@ const makeSms = () => ({
 });
 
 const makeBlacklist = () => ({
-  revoke: jest.fn(),
-  isRevoked: jest.fn().mockReturnValue(false),
+  revoke: jest.fn().mockResolvedValue(undefined),
+  isRevoked: jest.fn().mockResolvedValue(false),
 });
 
-const makeRedis = () => ({
-  ttl: jest.fn<Promise<number>, [string]>().mockResolvedValue(-2),
-  set: jest.fn<Promise<'OK'>, unknown[]>().mockResolvedValue('OK' as const),
-  del: jest.fn<Promise<number>, [string]>().mockResolvedValue(1),
-});
+const makeRedis = () => {
+  const store = new Map<string, { value: string; ttl: number }>();
+
+  return {
+    store,
+    ttl: jest.fn<Promise<number>, [string]>((key: string) =>
+      Promise.resolve(store.get(key)?.ttl ?? 90),
+    ),
+    set: jest.fn<Promise<'OK' | null>, unknown[]>(
+      (...args: unknown[]): Promise<'OK' | null> => {
+        const key = args[0] as string;
+        const value = String(args[1]);
+        const hasNx = args.includes('NX');
+        if (hasNx && store.has(key)) {
+          return Promise.resolve(null);
+        }
+        store.set(key, { value, ttl: 90 });
+        return Promise.resolve('OK');
+      },
+    ),
+    del: jest.fn<Promise<number>, [string]>((key: string) => {
+      store.delete(key);
+      return Promise.resolve(1);
+    }),
+    incr: jest.fn<Promise<number>, [string]>((key: string) => {
+      const prev = Number(store.get(key)?.value ?? 0);
+      const next = prev + 1;
+      store.set(key, { value: String(next), ttl: store.get(key)?.ttl ?? 3600 });
+      return Promise.resolve(next);
+    }),
+    expire: jest.fn<Promise<number>, [string, number]>(
+      (key: string, seconds: number) => {
+        const entry = store.get(key);
+        if (entry) entry.ttl = seconds;
+        return Promise.resolve(1);
+      },
+    ),
+  };
+};
 
 const makeConfig = () => ({
   get: jest.fn((key: string) => {
@@ -302,6 +341,56 @@ describe('PasswordResetService', () => {
       await expect(
         service.chooseMethod(validSessionJwt, 'OTP'),
       ).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('OTP path: two concurrent requests via Promise.all produce exactly one success and one 409', async () => {
+      prisma.db.user.findUnique.mockResolvedValue({ phone: '+237600000001' });
+
+      const results = await Promise.allSettled([
+        service.chooseMethod(validSessionJwt, 'OTP'),
+        service.chooseMethod(validSessionJwt, 'OTP'),
+      ]);
+
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0].reason).toBeInstanceOf(ConflictException);
+    });
+
+    it('OTP path: deletes cooldown key if SMS send fails so user is not locked out', async () => {
+      prisma.db.user.findUnique.mockResolvedValue({ phone: '+237600000001' });
+      sms.sendOtp.mockRejectedValueOnce(new Error('SMS provider down'));
+
+      await expect(
+        service.chooseMethod(validSessionJwt, 'OTP'),
+      ).rejects.toThrow('SMS provider down');
+
+      expect(redis.del).toHaveBeenCalledWith(
+        `pwd-reset-cooldown:${baseSession.id}`,
+      );
+      expect(redis.store.has(`pwd-reset-cooldown:${baseSession.id}`)).toBe(
+        false,
+      );
+    });
+
+    it('OTP path: 6th request in an hour for the same identifier returns 429 OtpHourlyLimitException', async () => {
+      prisma.db.user.findUnique.mockResolvedValue({ phone: '+237600000001' });
+
+      for (let i = 1; i <= 5; i++) {
+        redis.store.delete(`pwd-reset-cooldown:${baseSession.id}`);
+        await expect(
+          service.chooseMethod(validSessionJwt, 'OTP'),
+        ).resolves.toBeDefined();
+      }
+
+      redis.store.delete(`pwd-reset-cooldown:${baseSession.id}`);
+      await expect(
+        service.chooseMethod(validSessionJwt, 'OTP'),
+      ).rejects.toThrow(OtpHourlyLimitException);
     });
   });
 

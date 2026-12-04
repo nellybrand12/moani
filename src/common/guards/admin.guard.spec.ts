@@ -26,10 +26,4 @@ describe('AdminGuard', () => {
       ForbiddenException,
     );
   });
-
-  it('throws ForbiddenException for MERCHANT role', () => {
-    expect(() => guard.canActivate(makeContext(Role.MERCHANT))).toThrow(
-      ForbiddenException,
-    );
-  });
 });

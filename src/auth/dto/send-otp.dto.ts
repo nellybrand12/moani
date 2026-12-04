@@ -11,4 +11,3 @@ export class SendOtpDto {
   @IsIn(['sms', 'whatsapp'])
   channel?: OtpChannel = 'sms';
 }
-

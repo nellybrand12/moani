@@ -1,19 +1,29 @@
 import {
   ConflictException,
+  Inject,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
+import Redis from 'ioredis';
 import { TokenBlacklistService } from '../lib/token-blacklist/token-blacklist.service';
+import { AuditLogService } from '../lib/audit-log/audit-log.service';
 import { PrismaService } from '../lib/database/prisma/prisma.service';
+import { REDIS_CLIENT } from '../redis/redis.constants';
+import { normalizeEmail } from '../common/utils/email.util';
 import { UserEntity } from '../users/entities/user.entity';
 import type { AdminRegisterDto } from './dto/admin-register.dto';
 import type { LoginDto } from './dto/login.dto';
-import type { MerchantRegisterDto } from './dto/merchant-register.dto';
 import type { RegisterDto } from './dto/register.dto';
 import type { SendOtpDto } from './dto/send-otp.dto';
 import type { JwtPayload } from './interfaces/jwt-payload.interface';
+import {
+  LOGIN_FAIL_MAX,
+  LOGIN_FAIL_WINDOW_SECONDS,
+  LoginLockoutException,
+  normalizeLoginIdentifier,
+} from './otp-rate-limit.util';
 import { OtpService } from './otp.service';
 
 const BCRYPT_ROUNDS = 10;
@@ -25,6 +35,8 @@ export class AuthService {
     private readonly otpService: OtpService,
     private readonly jwtService: JwtService,
     private readonly blacklist: TokenBlacklistService,
+    private readonly auditLog: AuditLogService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
   /**
@@ -81,7 +93,7 @@ export class AuthService {
       data: {
         phone: dto.phone,
         isPhoneVerified: true,
-        email: dto.email ?? null,
+        email: dto.email ? normalizeEmail(dto.email) : null,
         firstName: dto.firstName,
         lastName: dto.lastName,
         passwordHash,
@@ -95,101 +107,95 @@ export class AuthService {
   }
 
   /**
-   * Registers a new admin after OTP verification.
+   * Creates a new admin on behalf of an already-authenticated admin (SEC-01).
    *
-   * Creates a User with role=ADMIN and an associated AdminProfile.
-   * No dateOfBirth or transactionPin required.
+   * Callers MUST be behind JwtAuthGuard + AdminGuard. No OTP is required —
+   * the acting admin vouches for the new account, so the phone is stored as
+   * unverified and no token is issued for the new admin. The user, its
+   * AdminProfile and the AuditLog entry are written in one transaction.
    */
   async registerAdmin(
     dto: AdminRegisterDto,
-  ): Promise<{ accessToken: string; user: UserEntity }> {
+    actorUserId: string,
+  ): Promise<{ user: UserEntity }> {
+    const email = normalizeEmail(dto.email);
     await this.assertPhoneAvailable(dto.phone);
-    await this.assertEmailAvailable(dto.email);
-
-    // OTP must verify before any DB write
-    await this.otpService.verify(dto.phone, dto.otp);
+    await this.assertEmailAvailable(email);
 
     const passwordHash = await bcrypt.hash(dto.password, BCRYPT_ROUNDS);
+    const permissionsLevel = dto.permissionsLevel ?? 1;
 
-    const user = await this.prisma.db.user.create({
-      data: {
-        phone: dto.phone,
-        isPhoneVerified: true,
-        email: dto.email,
-        firstName: dto.firstName,
-        lastName: dto.lastName,
-        passwordHash,
-        role: 'ADMIN',
-        adminProfile: {
-          create: {
-            department: dto.department ?? null,
-            permissionsLevel: dto.permissionsLevel ?? 1,
+    const user = await this.prisma.db.$transaction(async (tx) => {
+      const created = await tx.user.create({
+        data: {
+          phone: dto.phone,
+          isPhoneVerified: false,
+          email,
+          firstName: dto.firstName,
+          lastName: dto.lastName,
+          passwordHash,
+          role: 'ADMIN',
+          adminProfile: {
+            create: {
+              department: dto.department ?? null,
+              permissionsLevel,
+            },
           },
         },
-      },
+      });
+
+      await this.auditLog.log(
+        actorUserId,
+        'ADMIN_CREATED',
+        'User',
+        created.id,
+        { permissionsLevel },
+        tx,
+      );
+
+      return created;
     });
 
-    const accessToken = this.signToken(user.id, user.role);
-    return { accessToken, user: new UserEntity(user) };
-  }
-
-  /**
-   * Registers a new merchant owner after OTP verification.
-   *
-   * Creates a User with role=MERCHANT and an associated MerchantOwnerProfile
-   * with kycStatus=PENDING. No transactionPin required.
-   */
-  async registerMerchant(
-    dto: MerchantRegisterDto,
-  ): Promise<{ accessToken: string; user: UserEntity }> {
-    await this.assertPhoneAvailable(dto.phone);
-    if (dto.email) {
-      await this.assertEmailAvailable(dto.email);
-    }
-
-    // OTP must verify before any DB write
-    await this.otpService.verify(dto.phone, dto.otp);
-
-    const passwordHash = await bcrypt.hash(dto.password, BCRYPT_ROUNDS);
-
-    const user = await this.prisma.db.user.create({
-      data: {
-        phone: dto.phone,
-        isPhoneVerified: true,
-        email: dto.email ?? null,
-        firstName: dto.firstName,
-        lastName: dto.lastName,
-        passwordHash,
-        dateOfBirth: new Date(dto.dateOfBirth),
-        role: 'MERCHANT',
-        merchantOwnerProfile: {
-          create: {},
-        },
-      },
-    });
-
-    const accessToken = this.signToken(user.id, user.role);
-    return { accessToken, user: new UserEntity(user) };
+    return { user: new UserEntity(user) };
   }
 
   /**
    * Authenticates via email-or-phone + password.
    *
-   * If email is provided, the user must have isEmailVerified=true.
-   * Returns the same error for "not found" and "wrong password"
-   * to prevent enumeration attacks.
+   * Per-identifier lockout (`login-fail:<normalized phone or email>`):
+   *  - Incremented on each failed login (unknown identifier, wrong password,
+   *    or unverified email); `EXPIRE 900` set on first increment.
+   *  - At 5 failures, writes an AuditLog entry and throws `LoginLockoutException`
+   *    (429 with `Retry-After` from the key TTL) until the key expires.
+   *  - Counts attempts for unknown identifiers identically to known ones so the
+   *    endpoint cannot be used to enumerate accounts.
+   *  - Resets (`DEL`) the counter on a successful login.
    */
   async login(
     dto: LoginDto,
   ): Promise<{ accessToken: string; user: UserEntity }> {
+    const normalizedIdentifier = normalizeLoginIdentifier(dto);
+    const failKey = `login-fail:${normalizedIdentifier}`;
+
+    // Check if the identifier is already locked out (>= 5 failures)
+    const existingRaw = await this.redis.get(failKey);
+    const existingCount = existingRaw ? Number(existingRaw) : 0;
+    if (existingCount >= LOGIN_FAIL_MAX) {
+      const ttl = await this.redis.ttl(failKey);
+      throw new LoginLockoutException(
+        ttl > 0 ? ttl : LOGIN_FAIL_WINDOW_SECONDS,
+      );
+    }
+
     const user = dto.phone
       ? await this.prisma.db.user.findUnique({ where: { phone: dto.phone } })
       : await this.prisma.db.user.findUnique({
-          where: { email: dto.email! },
+          where: { email: normalizedIdentifier },
         });
 
     // Email login requires prior verification
     if (dto.email && user && !user.isEmailVerified) {
+      await this.recordFailedLogin(failKey, normalizedIdentifier, user.id);
       throw new UnauthorizedException(
         'Email not verified. Please verify your email or log in with your phone number.',
       );
@@ -199,11 +205,47 @@ export class AuthService {
       user !== null && (await bcrypt.compare(dto.password, user.passwordHash));
 
     if (!user || !isMatch) {
+      await this.recordFailedLogin(failKey, normalizedIdentifier, user?.id);
       throw new UnauthorizedException('Invalid credentials');
     }
 
+    // Reset failure counter on successful login
+    await this.redis.del(failKey);
+
     const accessToken = this.signToken(user.id, user.role);
     return { accessToken, user: new UserEntity(user) };
+  }
+
+  private async recordFailedLogin(
+    failKey: string,
+    normalizedIdentifier: string,
+    userId?: string,
+  ): Promise<void> {
+    const count = await this.redis.incr(failKey);
+    if (count === 1) {
+      await this.redis.expire(failKey, LOGIN_FAIL_WINDOW_SECONDS);
+    }
+
+    if (count >= LOGIN_FAIL_MAX) {
+      const ttl = await this.redis.ttl(failKey);
+      const retryAfter = ttl > 0 ? ttl : LOGIN_FAIL_WINDOW_SECONDS;
+
+      if (count === LOGIN_FAIL_MAX) {
+        await this.auditLog.log(
+          userId ?? 'anonymous',
+          'LOGIN_IDENTIFIER_LOCKED',
+          userId ? 'User' : 'LoginIdentifier',
+          userId ?? normalizedIdentifier,
+          {
+            identifier: normalizedIdentifier,
+            failures: count,
+            lockoutSeconds: retryAfter,
+          },
+        );
+      }
+
+      throw new LoginLockoutException(retryAfter);
+    }
   }
 
   /**
@@ -213,13 +255,13 @@ export class AuthService {
    * TTL so the blacklist entry is automatically cleaned up when the token
    * would have expired anyway.
    */
-  logout(token: string): { message: string } {
+  async logout(token: string): Promise<{ message: string }> {
     const decoded = this.jwtService.decode<{ exp?: number }>(token);
     const nowSec = Math.floor(Date.now() / 1000);
     const expSec = decoded?.exp ?? nowSec;
     const ttlMs = Math.max((expSec - nowSec) * 1000, 0);
 
-    this.blacklist.revoke(token, ttlMs);
+    await this.blacklist.revoke(token, ttlMs);
     return { message: 'Logged out successfully' };
   }
 

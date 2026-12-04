@@ -11,6 +11,7 @@ import { ThrottlerExceptionFilter } from '../common/filters/throttler-exception.
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { EmailOtpService } from './email-otp.service';
+import { OtpHourlyLimitException } from './otp-rate-limit.util';
 import { PasswordResetService } from './password-reset.service';
 import { UsersService } from '../users/users.service';
 
@@ -20,7 +21,6 @@ const mockAuthService = {
   sendOtp: jest.fn().mockResolvedValue({ message: 'OTP sent successfully' }),
   register: jest.fn(),
   registerAdmin: jest.fn(),
-  registerMerchant: jest.fn(),
   login: jest.fn().mockResolvedValue({
     accessToken: 'mock.jwt',
     user: { id: 'u1' },
@@ -142,17 +142,18 @@ describe('Rate Limiting (integration)', () => {
   // ── Login rate limiting ────────────────────────────────────────────────────
 
   describe('POST /auth/login', () => {
-    it('returns 429 after exceeding the login throttle limit', async () => {
-      // Login limit is 5 per 15 min per IP
-      for (let i = 0; i < 5; i++) {
-        await request(app.getHttpServer())
+    it('returns 429 after exceeding the login throttle limit (20 per 15 min per IP)', async () => {
+      // Login limit is 20 per 15 min per IP
+      for (let i = 0; i < 20; i++) {
+        const allowed = await request(app.getHttpServer())
           .post('/auth/login')
-          .send({ phone: '+237600000001', password: 'Test1234' });
+          .send({ phone: '+237670000001', password: 'Test1234' });
+        expect(allowed.status).not.toBe(429);
       }
 
       const res = await request(app.getHttpServer())
         .post('/auth/login')
-        .send({ phone: '+237600000001', password: 'Test1234' });
+        .send({ phone: '+237670000001', password: 'Test1234' });
 
       expect(res.status).toBe(429);
       expect(res.body.retryAfter).toBeDefined();
@@ -180,6 +181,25 @@ describe('Rate Limiting (integration)', () => {
         statusCode: 429,
         message: 'Too many requests. Please try again later.',
         retryAfter: 60,
+      });
+    });
+
+    it('includes dynamic Retry-After header from Redis TTL when per-phone hourly cap (OtpHourlyLimitException) is exceeded', async () => {
+      mockPasswordReset.initiate.mockRejectedValueOnce(
+        new OtpHourlyLimitException(2845),
+      );
+
+      const res = await request(app.getHttpServer())
+        .post('/auth/password-reset/initiate')
+        .send({ phoneNumber: '+237670000001' });
+
+      expect(res.status).toBe(429);
+      expect(res.headers['retry-after']).toBe('2845');
+      expect(res.body).toEqual({
+        statusCode: 429,
+        message:
+          'Too many OTP requests for this number. Please try again later.',
+        retryAfter: 2845,
       });
     });
   });

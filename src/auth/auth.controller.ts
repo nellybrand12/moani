@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { AdminGuard } from '../common/guards/admin.guard';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { UsersService } from '../users/users.service';
 import { AuthService } from './auth.service';
@@ -21,7 +22,6 @@ import { ChooseResetMethodDto } from './dto/choose-reset-method.dto';
 import { CompletePasswordResetDto } from './dto/complete-password-reset.dto';
 import { InitiatePasswordResetDto } from './dto/initiate-password-reset.dto';
 import { LoginDto } from './dto/login.dto';
-import { MerchantRegisterDto } from './dto/merchant-register.dto';
 import { RegisterDto } from './dto/register.dto';
 import { SendOtpDto } from './dto/send-otp.dto';
 import { VerifyEmailDto } from './dto/verify-email.dto';
@@ -57,27 +57,28 @@ export class AuthController {
     return this.authService.register(dto);
   }
 
-  /** POST /auth/admin/register — OTP-verified admin registration + immediate JWT */
+  /**
+   * POST /auth/admin/register — create a new admin (SEC-01).
+   *
+   * Restricted to authenticated admins. The first admin is created with
+   * `npm run seed:admin`. Every creation is written to the audit log.
+   */
   @Post('admin/register')
-  registerAdmin(@Body() dto: AdminRegisterDto) {
-    return this.authService.registerAdmin(dto);
-  }
-
-  /** POST /auth/merchant/register — OTP-verified merchant registration + immediate JWT */
-  @Post('merchant/register')
-  registerMerchant(@Body() dto: MerchantRegisterDto) {
-    return this.authService.registerMerchant(dto);
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  registerAdmin(@CurrentUser() actor: AuthUser, @Body() dto: AdminRegisterDto) {
+    return this.authService.registerAdmin(dto, actor.id);
   }
 
   /**
    * POST /auth/login
    *
-   * Rate-limited to 5 attempts per 15 minutes per IP to slow credential
-   * stuffing and brute-force attacks.
+   * Rate-limited to 20 attempts per 15 minutes per IP so shared carrier IPs
+   * do not lock out unrelated users, combined with a 5-failure per-identifier
+   * Redis lockout (`login-fail:<normalized phone or email>`).
    */
   @Post('login')
   @HttpCode(HttpStatus.OK)
-  @Throttle({ default: { limit: 5, ttl: 900_000 } })
+  @Throttle({ default: { limit: 20, ttl: 900_000 } })
   login(@Body() dto: LoginDto) {
     return this.authService.login(dto);
   }
@@ -92,8 +93,9 @@ export class AuthController {
   /**
    * POST /auth/logout — revokes the current JWT.
    *
-   * The token is added to the in-memory blacklist and will be rejected
-   * by JwtAuthGuard on subsequent requests until it naturally expires.
+   * The token is added to the Redis-backed blacklist (`bl:<sha256(jwt)>`)
+   * and will be rejected by JwtAuthGuard on subsequent requests until it
+   * naturally expires.
    */
   @Post('logout')
   @HttpCode(HttpStatus.OK)

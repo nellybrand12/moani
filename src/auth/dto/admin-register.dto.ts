@@ -1,29 +1,28 @@
 import {
   IsEmail,
+  IsInt,
   IsOptional,
   IsPhoneNumber,
   IsString,
-  Length,
   Matches,
+  Max,
   MaxLength,
+  Min,
   MinLength,
 } from 'class-validator';
+import { NormalizeEmail } from '../../common/utils/email.util';
 
 /**
  * AdminRegisterDto — fields required for admin account creation.
  *
- * Admins provide phone (for OTP), email (required), password, and name.
+ * Admins provide phone, email (required), password, and name.
  * No dateOfBirth or transactionPin — those are user-only fields.
  */
 export class AdminRegisterDto {
   @IsPhoneNumber('CM')
   phone: string;
 
-  /** 6-digit numeric OTP received via SMS */
-  @IsString()
-  @Length(6, 6)
-  otp: string;
-
+  @NormalizeEmail()
   @IsEmail()
   email: string;
 
@@ -54,6 +53,10 @@ export class AdminRegisterDto {
   @MaxLength(100)
   department?: string;
 
+  /** Only settable by an authenticated admin (endpoint is admin-guarded). */
   @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(10)
   permissionsLevel?: number;
 }

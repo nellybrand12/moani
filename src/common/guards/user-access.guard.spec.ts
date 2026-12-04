@@ -3,15 +3,18 @@ import { Role } from '../../../generated/prisma/client';
 import { UserAccessGuard } from './user-access.guard';
 
 function makeContext(
-  userId: string,
-  role: Role,
-  paramId: string,
+  userId: string | undefined,
+  role: Role | undefined,
+  paramId: string | undefined,
 ): ExecutionContext {
   return {
     switchToHttp: () => ({
       getRequest: () => ({
-        user: { id: userId, role },
-        params: { id: paramId },
+        user:
+          userId === undefined && role === undefined
+            ? undefined
+            : { id: userId, role },
+        params: paramId === undefined ? {} : { id: paramId },
       }),
     }),
   } as unknown as ExecutionContext;
@@ -42,15 +45,12 @@ describe('UserAccessGuard', () => {
     ).toThrow(ForbiddenException);
   });
 
-  it('allows a MERCHANT to access their own :id', () => {
-    expect(
-      guard.canActivate(makeContext('merchant-1', Role.MERCHANT, 'merchant-1')),
-    ).toBe(true);
-  });
-
-  it('throws ForbiddenException when MERCHANT tries to access another :id', () => {
+  it('throws ForbiddenException when both user.id and paramId are undefined (SEC-06)', () => {
     expect(() =>
-      guard.canActivate(makeContext('merchant-1', Role.MERCHANT, 'user-2')),
+      guard.canActivate(makeContext(undefined, Role.USER, undefined)),
+    ).toThrow(ForbiddenException);
+    expect(() =>
+      guard.canActivate(makeContext(undefined, undefined, undefined)),
     ).toThrow(ForbiddenException);
   });
 });

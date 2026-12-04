@@ -6,6 +6,7 @@ import {
   MaxLength,
   MinLength,
 } from 'class-validator';
+import { NormalizeEmail } from '../../common/utils/email.util';
 
 /**
  * UpdateUserDto — fields the user may update via PATCH /users/:id.
@@ -27,6 +28,7 @@ export class UpdateUserDto {
   lastName?: string;
 
   @IsOptional()
+  @NormalizeEmail()
   @IsEmail()
   email?: string;
 

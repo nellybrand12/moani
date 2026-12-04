@@ -1,16 +1,18 @@
 # Rate Limiting
 
-> Last updated: 2026-09-05  
+> Last updated: 2026-11-12  
 > Status: **Live in production**
 
 ## Overview
 
-The Moani backend uses a two-layer rate limiting strategy:
+The Moani backend uses a multi-layer rate limiting strategy:
 
 1. **Per-IP throttling** via `@nestjs/throttler` — applied globally, with per-endpoint overrides for sensitive auth routes.
-2. **Per-identifier cooldowns** at the service layer — using Redis TTL keys to enforce resend intervals and attempt limits per phone number or session.
+2. **Atomic per-identifier cooldowns (90s)** at the service layer — using Redis `SET key 1 EX 90 NX` before sending to prevent concurrent duplicate sends.
+3. **Per-identifier hourly caps (5 / hour)** at the service layer — using Redis `INCR otp-hourly:<identifier>` + `EXPIRE 3600` to cap total OTP / reset dispatches per phone or email regardless of IP rotation.
+4. **Per-identifier login failure lockout (5 failures / 15 min)** at the service layer — using Redis `INCR login-fail:<normalized phone or email>` + `EXPIRE 900` to lock out brute-force attempts per identifier while raising the per-IP login cap to 20 / 15 min for shared carrier NATs.
 
-Both layers are independent and apply simultaneously.
+All layers are independent and apply simultaneously.
 
 ---
 
@@ -19,7 +21,7 @@ Both layers are independent and apply simultaneously.
 | Dependency | Purpose |
 |---|---|
 | `@nestjs/throttler` ^6.5 | Express-level per-IP rate limiting |
-| `ioredis` (via `REDIS_CLIENT`) | Per-phone/session cooldowns. Requires a live Redis instance at `REDIS_URL` |
+| `ioredis` (via `REDIS_CLIENT`) | Atomic 90s cooldowns, 5/hr per-identifier caps, and token blacklist (`bl:<sha256>`) |
 | Express `trust proxy` = 1 | Ensures `req.ip` reflects the real client behind Railway's proxy |
 
 ---
@@ -41,14 +43,14 @@ Railway sits behind a reverse proxy. Without this, all requests appear to come f
 
 ---
 
-## Per-Endpoint Limits
+## Per-Endpoint Limits (Per-IP)
 
 ### Auth Endpoints (stricter overrides)
 
 | Endpoint | Limit | Window | Why |
 |---|---|---|---|
 | `POST /auth/otp/send` | 3 | 15 min | Protects SMS costs (Africa's Talking). Most critical limit. |
-| `POST /auth/login` | 5 | 15 min | Slows credential stuffing / brute-force |
+| `POST /auth/login` | 20 | 15 min | Accommodates shared carrier IPs while per-identifier lockout (`login-fail:<id>`) stops brute-force after 5 failures |
 | `POST /auth/password-reset/initiate` | 3 | 15 min | Prevents reset session spam |
 | `POST /auth/password-reset/method` | 3 | 15 min | Triggers SMS/email delivery |
 | `POST /auth/password-reset/verify-otp` | 5 | 15 min | Limits OTP guessing per IP (service layer also enforces 5 per session) |
@@ -66,17 +68,19 @@ Inherit the global 100 req / 60s limit.
 
 ---
 
-## OTP Resend Cooldown (90 seconds)
+## Atomic OTP Resend Cooldown (90 seconds)
 
-**Separate from the per-IP throttler.** This is a per-phone-number (or per-session) cooldown enforced at the service layer.
+**Separate from the per-IP throttler.** Enforced via `acquireAtomicCooldown()` in `src/auth/otp-rate-limit.util.ts`.
 
 ### How it works
 
-1. After a successful OTP send, a Redis key is set with a 90-second TTL:
+1. **Before** generating or sending an OTP, the service atomically acquires the cooldown lock:
+   ```
+   SET <cooldownKey> "1" EX 90 NX
+   ```
    - `OtpService`: key `otp-cooldown:<phone>`, TTL 90s
    - `PasswordResetService`: key `pwd-reset-cooldown:<sessionId>`, TTL 90s
-2. On the next request for the same phone/session, the service checks `redis.ttl(cooldownKey)`.
-3. If TTL > 0, a **409 Conflict** is returned (not 429):
+2. If `SET ... NX` returns `null` (lock already held by an earlier or concurrent request), the service reads `redis.ttl(cooldownKey)` and throws **409 Conflict**:
 
 ```json
 {
@@ -86,23 +90,33 @@ Inherit the global 100 req / 60s limit.
 }
 ```
 
-4. The cooldown key is set **after** the SMS is successfully sent — a failed send does not lock the user out.
+3. If the downstream send fails, the service immediately deletes the cooldown key (`DEL <cooldownKey>`) so a failed send never locks the user out.
 
 ### Why 409, not 429
 
-- **429** is used by the throttler for IP-based rate limiting — a generic "slow down" signal.
-- **409** is used for the domain-specific cooldown — the mobile app uses the `retryAfterSeconds` field to show an accurate countdown timer ("Resend in 0:47").
-- Using different status codes lets the mobile app show the right UI for each case.
+- **429** is used for rate limiting (per-IP throttler and the 5/hour per-phone cap).
+- **409** is used for the 90-second resend cooldown — the mobile app uses `retryAfterSeconds` to render an inline countdown timer ("Resend in 0:47").
 
-### Interaction with the 3-per-15-min cap
+---
 
-The cooldown and the throttler are **fully independent**:
+## Per-Identifier Hourly Cap (5 per hour)
 
-- A user sends OTP at t=0 → cooldown active until t=90s
-- User retries at t=30s → **409** (cooldown, not 429)
-- User retries at t=91s → allowed (cooldown expired, 2nd of 3 in the 15-min window)
-- User retries at t=181s → allowed (cooldown expired, 3rd of 3)
-- User retries at t=271s → **429** (15-min IP cap exhausted, must wait ~12 more min)
+Enforced via `enforceHourlyCap()` in `src/auth/otp-rate-limit.util.ts` across `OtpService` and `PasswordResetService`:
+
+1. Increments `otp-hourly:<identifier>` (`INCR`).
+2. On the first increment (`count === 1`), sets `EXPIRE otp-hourly:<identifier> 3600`.
+3. When `count > 5`, queries `TTL otp-hourly:<identifier>` and throws `OtpHourlyLimitException` (**429 Too Many Requests**) with a `Retry-After` header equal to the remaining TTL.
+
+---
+
+## Per-Identifier Login Lockout (5 failures / 15 minutes)
+
+Enforced in `AuthService.login()` (`src/auth/auth.service.ts`):
+
+1. Identifier is normalized (`phone` trimmed/whitespace-stripped, `email` trimmed and lowercased) into Redis key `login-fail:<normalized phone or email>`.
+2. Each failed login (including unknown identifiers, to prevent account enumeration) increments `INCR login-fail:<id>` and sets `EXPIRE 900` on first increment.
+3. On the 5th failure (`count >= 5`), an `AuditLog` entry (`LOGIN_IDENTIFIER_LOCKED`) is written and `LoginLockoutException` (**429 Too Many Requests**) is thrown with `Retry-After` set from the Redis key TTL until the key expires.
+4. A successful login before lockout deletes `login-fail:<id>` (`DEL`), resetting the failure count.
 
 ---
 
@@ -122,7 +136,7 @@ These are **in addition to** the per-IP throttler limits.
 
 ## 429 Response Format
 
-When the throttler (per-IP) rejects a request, the response is:
+When the per-IP throttler or per-identifier hourly cap rejects a request, `ThrottlerExceptionFilter` returns:
 
 ```json
 {
@@ -132,21 +146,14 @@ When the throttler (per-IP) rejects a request, the response is:
 }
 ```
 
-With the HTTP header: `Retry-After: 60`
-
-This is handled by `ThrottlerExceptionFilter` in `src/common/filters/throttler-exception.filter.ts`, registered globally in `main.ts`.
+With the HTTP header: `Retry-After: <retryAfter>` (60s for `@nestjs/throttler`, or the exact Redis TTL in seconds for `OtpHourlyLimitException`).
 
 ---
 
 ## Scaling Notes
 
-> ⚠️ **Single-instance only.** The current setup uses `@nestjs/throttler`'s default in-memory storage. Rate limit counters do not sync across instances.
-
-If the app scales to multiple Railway replicas:
-
-1. Replace the throttler storage with `ThrottlerStorageRedisService` (from `@nestjs/throttler` or a Redis adapter).
-2. The per-phone/session cooldowns already use Redis, so they'll work correctly across instances.
-3. `TokenBlacklistService` (logout/password-reset) is also in-memory and will need the same treatment.
+1. Per-phone/session 90s cooldowns, 5/hr caps, and `TokenBlacklistService` all use Redis (`REDIS_CLIENT`) and work across multiple replicas.
+2. `@nestjs/throttler` per-IP limits still use default in-memory storage; switch to `ThrottlerStorageRedisService` if scaling to multiple Railway replicas.
 
 ---
 
@@ -158,8 +165,9 @@ If the app scales to multiple Railway replicas:
 | `src/app.module.ts` | Global 100/min throttle, `APP_GUARD` |
 | `src/app.controller.ts` | `@SkipThrottle()` on health check |
 | `src/auth/auth.controller.ts` | Per-endpoint `@Throttle` overrides (15-min windows) |
-| `src/auth/otp.service.ts` | 90-second per-phone cooldown |
-| `src/auth/password-reset.service.ts` | 90-second per-session cooldown + Redis injection |
-| `src/common/filters/throttler-exception.filter.ts` | Custom 429 filter with `Retry-After` header |
-| `src/auth/otp.service.spec.ts` | Cooldown unit tests |
-| `src/auth/throttle.spec.ts` | Integration throttle tests |
+| `src/auth/otp-rate-limit.util.ts` | Shared atomic `SET ... EX 90 NX` cooldown & 5/hr `INCR` + `EXPIRE 3600` helpers |
+| `src/auth/otp.service.ts` | Atomic 90s cooldown + rollback on failure + 5/hr per-phone cap |
+| `src/auth/password-reset.service.ts` | Atomic 90s cooldown + rollback on failure + 5/hr per-identifier cap |
+| `src/common/filters/throttler-exception.filter.ts` | Custom 429 filter with dynamic `Retry-After` header |
+| `src/auth/otp.service.spec.ts` | Concurrency (`Promise.all`), rollback, and 6th-send 429 unit tests |
+| `src/auth/throttle.spec.ts` | Integration throttle & `Retry-After` header tests |

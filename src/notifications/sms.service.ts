@@ -1,16 +1,29 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
+import {
+  handleDeliveryFallback,
+  maskRecipient,
+  warnIfConsoleFallbackInProd,
+} from '../common/logging/delivery-fallback.util';
 import { WhatsappService } from './whatsapp.service';
+
+interface AtSmsClient {
+  send: (opts: {
+    to: string[];
+    message: string;
+    from?: string;
+  }) => Promise<unknown>;
+}
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const AfricasTalking = require('africastalking') as (opts: {
   apiKey: string;
   username: string;
-}) => { SMS: any };
+}) => { SMS: AtSmsClient };
 
 export interface SendOtpOptions {
   phone: string;
   code: string;
-  flow: 'signup' | 'login' | 'password-reset' | string;
+  flow: 'signup' | 'login' | 'password-reset' | (string & {});
   expiresInMinutes?: number;
   channel?: 'sms' | 'whatsapp';
 }
@@ -52,13 +65,13 @@ export function isAfricasTalkingConfigured(): boolean {
 /**
  * SmsService — SMS delivery and shared OTP dispatch via Africa's Talking.
  *
- * Stubs to console logs when AT credentials are not set or contain placeholders.
+ * Uses shared SEC-03 fallback helper for stub and delivery-error paths.
  */
 @Injectable()
 export class SmsService {
   private readonly logger = new Logger(SmsService.name);
 
-  private readonly sms: any;
+  private readonly sms: AtSmsClient | null;
   private readonly senderId?: string;
   private isConfigured: boolean;
 
@@ -66,10 +79,12 @@ export class SmsService {
     this.isConfigured = isAfricasTalkingConfigured();
     this.senderId = process.env['AT_SENDER_ID'];
 
+    warnIfConsoleFallbackInProd(this.logger, SmsService.name);
+
     if (!this.isConfigured) {
       this.sms = null;
       this.logger.warn(
-        "Africa's Talking credentials not configured or placeholder detected — SMS delivery is stubbed to console.",
+        "Africa's Talking credentials not configured or placeholder detected — SMS delivery is in stub mode.",
       );
     } else {
       try {
@@ -89,16 +104,15 @@ export class SmsService {
 
   /**
    * Single shared method for OTP dispatch across ALL flows (signup, login, password-reset).
-   *
-   * 1. Checks whether Africa's Talking is properly configured (not empty or placeholder).
-   *    If NOT configured: logs OTP with clear flow label to console and returns successfully.
-   * 2. If configured: attempts API delivery via Africa's Talking (SMS or WhatsApp).
-   * 3. If the API call fails (e.g. 401 Unauthorized, insufficient balance, timeout):
-   *    catches the error, logs a server error for monitoring, and deliberately falls back
-   *    to console logging so the user flow is not crashed with an unhandled 500 error.
    */
   async sendOtp(options: SendOtpOptions): Promise<void> {
-    const { phone, code, flow, expiresInMinutes = 10, channel = 'sms' } = options;
+    const {
+      phone,
+      code,
+      flow,
+      expiresInMinutes = 10,
+      channel = 'sms',
+    } = options;
     const flowLabel = flow.toUpperCase();
     const message =
       flow === 'password-reset'
@@ -107,9 +121,14 @@ export class SmsService {
 
     // 1. Check whether Africa's Talking credentials are configured before attempting API call
     if (!this.isConfigured) {
-      this.logger.log(
-        `[OTP STUB - ${flowLabel}] To: ${phone} | Code: ${code} | Message: ${message}`,
-      );
+      handleDeliveryFallback({
+        logger: this.logger,
+        mode: 'stub',
+        channel: 'OTP',
+        flowLabel,
+        recipient: phone,
+        sensitiveDetail: `Code: ${code} | Message: ${message}`,
+      });
       return;
     }
 
@@ -117,70 +136,83 @@ export class SmsService {
     try {
       if (channel === 'whatsapp' && this.whatsapp) {
         try {
-          await this.whatsapp.send(phone, message);
+          await this.whatsapp.send(phone, message, flowLabel);
           this.logger.log(
-            `[OTP SENT - ${flowLabel}] Delivered successfully to ${phone} via WhatsApp`,
+            `[OTP SENT - ${flowLabel}] Delivered successfully to ${maskRecipient(phone)} via WhatsApp`,
           );
           return;
         } catch (whatsappErr) {
           this.logger.warn(
-            `[OTP WHATSAPP FAILED] Delivery to ${phone} failed (${(whatsappErr as Error)?.message}). Falling back to SMS.`,
+            `[OTP WHATSAPP FAILED] Delivery to ${maskRecipient(phone)} failed (${(whatsappErr as Error)?.message}). Falling back to SMS.`,
           );
         }
       }
 
-      await this.sms.send({
+      await this.sms!.send({
         to: [phone],
         message,
         ...(this.senderId ? { from: this.senderId } : {}),
       });
       this.logger.log(
-        `[OTP SENT - ${flowLabel}] Delivered successfully to ${phone} via SMS`,
+        `[OTP SENT - ${flowLabel}] Delivered successfully to ${maskRecipient(phone)} via SMS`,
       );
     } catch (err) {
-      // 3. DELIBERATE ARCHITECTURAL DECISION (Fallback vs Throw):
-      // If Africa's Talking API fails (e.g. invalid credentials 401, insufficient account balance,
-      // or provider network timeout), we catch the error, log a high-visibility server error for
-      // monitoring/Sentry, and FALL BACK to logging the OTP to the console rather than failing
-      // the entire user request.
-      //
-      // Rationale:
-      // 1. Prevents unhandled 500 server crashes leaking infrastructure issues to the client.
-      // 2. Preserves anti-enumeration security on public auth endpoints (password reset).
-      // 3. Allows staging/testing and admin troubleshooting via deployment logs even during
-      //    upstream SMS provider outages.
       this.logger.error(
-        `[OTP FAILED - ${flowLabel}] Africa's Talking API error sending to ${phone}: ${(err as Error)?.message}`,
+        `[OTP FAILED - ${flowLabel}] Africa's Talking API error sending to ${maskRecipient(phone)}: ${(err as Error)?.message}`,
         (err as Error)?.stack,
       );
-      this.logger.warn(
-        `[OTP FALLBACK - ${flowLabel}] To: ${phone} | Code: ${code} | (Delivery failed, logged to console to prevent blocking flow)`,
-      );
+      handleDeliveryFallback({
+        logger: this.logger,
+        mode: 'fallback',
+        channel: 'OTP',
+        flowLabel,
+        recipient: phone,
+        sensitiveDetail: `Code: ${code} | (Delivery failed, logged to console to prevent blocking flow)`,
+      });
     }
   }
 
   /**
    * General SMS send method (e.g. notifications).
    */
-  async send(phone: string, message: string): Promise<void> {
+  async send(
+    phone: string,
+    message: string,
+    flow = 'NOTIFICATION',
+  ): Promise<void> {
+    const flowLabel = flow.toUpperCase();
+
     if (!this.isConfigured) {
-      this.logger.log(`[SMS STUB] To: ${phone} | Message: ${message}`);
+      handleDeliveryFallback({
+        logger: this.logger,
+        mode: 'stub',
+        channel: 'SMS',
+        flowLabel,
+        recipient: phone,
+        sensitiveDetail: `Message: ${message}`,
+      });
       return;
     }
 
     try {
-      await this.sms.send({
+      await this.sms!.send({
         to: [phone],
         message,
         ...(this.senderId ? { from: this.senderId } : {}),
       });
     } catch (err) {
       this.logger.error(
-        `Africa's Talking SMS delivery failed to ${phone}: ${(err as Error)?.message}`,
+        `Africa's Talking SMS delivery failed to ${maskRecipient(phone)}: ${(err as Error)?.message}`,
         (err as Error)?.stack,
       );
-      this.logger.warn(`[SMS FALLBACK] To: ${phone} | Message: ${message}`);
+      handleDeliveryFallback({
+        logger: this.logger,
+        mode: 'fallback',
+        channel: 'SMS',
+        flowLabel,
+        recipient: phone,
+        sensitiveDetail: `Message: ${message}`,
+      });
     }
   }
 }
-

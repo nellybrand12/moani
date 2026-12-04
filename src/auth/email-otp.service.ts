@@ -10,6 +10,11 @@ import { randomInt } from 'crypto';
 import Redis from 'ioredis';
 import { REDIS_CLIENT } from '../redis/redis.constants';
 import { MailService } from '../lib/mail/mail.service';
+import {
+  acquireAtomicCooldown,
+  enforceHourlyCap,
+  OTP_COOLDOWN_SECONDS,
+} from './otp-rate-limit.util';
 
 interface OtpRecord {
   codeHash: string;
@@ -22,13 +27,16 @@ interface OtpRecord {
  * Same design as OtpService (phone OTP) but keyed by userId, not phone,
  * so a user can only have one live email OTP at a time regardless of address.
  *
- * Redis key:  email-otp:<userId>
- * TTL:        OTP_TTL_MINUTES env var (default 10 min) — shared with phone OTP
+ * Redis keys:
+ *  - `email-otp:<userId>`          — `{ codeHash, attempts }`, TTL `OTP_TTL_MINUTES` (default 10 min)
+ *  - `email-otp-cooldown:<userId>` — atomic 90 s cooldown (`SET ... EX 90 NX`, 409 on hit)
+ *  - `email-otp-hourly:<userId>`   — hourly cap counter (`INCR` + `EXPIRE 3600`, max 5/hour, 429)
  */
 @Injectable()
 export class EmailOtpService {
   private readonly ttlSeconds: number;
   private readonly maxAttempts = 5;
+  private readonly cooldownSeconds = OTP_COOLDOWN_SECONDS;
 
   constructor(
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
@@ -42,31 +50,60 @@ export class EmailOtpService {
     return `email-otp:${userId}`;
   }
 
+  /** Redis key for the per-user email resend cooldown (separate from OTP key). */
+  private cooldownKey(userId: string): string {
+    return `email-otp-cooldown:${userId}`;
+  }
+
+  /** Redis key for the per-user hourly email OTP cap. */
+  private hourlyKey(userId: string): string {
+    return `email-otp-hourly:${userId}`;
+  }
+
   /**
    * Generate a 6-digit OTP, hash it, store it in Redis under email-otp:<userId>,
    * and email the code to the given address.
    *
-   * A new send always overwrites any existing code for this user.
+   * 1. Atomically sets `email-otp-cooldown:<userId>` with `EX 90 NX` before sending.
+   *    If already set, throws 409 ConflictException with `retryAfterSeconds` from TTL.
+   * 2. Increments `email-otp-hourly:<userId>` (sets `EXPIRE 3600` on first increment).
+   *    If > 5, deletes the cooldown key and throws 429 with `retryAfter` from TTL.
+   * 3. Stores the hashed OTP and sends via MailService.
+   *    If sending fails, deletes the cooldown key so a failed send never locks the user out.
    */
   async send(userId: string, email: string): Promise<void> {
-    const code = randomInt(100_000, 1_000_000).toString();
-    const codeHash = await bcrypt.hash(code, 10);
-    const record: OtpRecord = { codeHash, attempts: 0 };
+    const cdKey = this.cooldownKey(userId);
 
-    await this.redis.set(
-      this.key(userId),
-      JSON.stringify(record),
-      'EX',
-      this.ttlSeconds,
-    );
+    // 1. Atomic 90-second cooldown lock before sending
+    await acquireAtomicCooldown(this.redis, cdKey, this.cooldownSeconds);
 
-    await this.mail.send(
-      email,
-      'Verify your Moani email address',
-      `Your Moani email verification code is: ${code}\n\nThis code expires in ${this.ttlSeconds / 60} minutes.`,
-      `<p>Your Moani email verification code is: <strong>${code}</strong></p>
+    try {
+      // 2. Per-user hourly cap (max 5 / hour)
+      await enforceHourlyCap(this.redis, this.hourlyKey(userId));
+
+      const code = randomInt(100_000, 1_000_000).toString();
+      const codeHash = await bcrypt.hash(code, 10);
+      const record: OtpRecord = { codeHash, attempts: 0 };
+
+      await this.redis.set(
+        this.key(userId),
+        JSON.stringify(record),
+        'EX',
+        this.ttlSeconds,
+      );
+
+      await this.mail.send(
+        email,
+        'Verify your Moani email address',
+        `Your Moani email verification code is: ${code}\n\nThis code expires in ${this.ttlSeconds / 60} minutes.`,
+        `<p>Your Moani email verification code is: <strong>${code}</strong></p>
        <p>This code expires in ${this.ttlSeconds / 60} minutes.</p>`,
-    );
+      );
+    } catch (err) {
+      // Delete cooldown key on failure so a failed send never locks the user out.
+      await this.redis.del(cdKey);
+      throw err;
+    }
   }
 
   /**
